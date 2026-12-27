@@ -283,3 +283,94 @@ class TestGMA2TelnetClientContextManager:
 
         # Verify connection was closed when exiting context
         mock_writer.close.assert_called_once()
+
+
+class TestIdleLink:
+    """A busy console must never be blocked by a link that nobody is reading."""
+
+    LINE = b'Macro : Attribute "COLORRGB1" At 100\r\n'
+
+    async def _run(self, serve, use):
+        """Run *use(client)* against a real local socket served by *serve*."""
+        import asyncio
+
+        from src.telnet_client import GMA2TelnetClient
+
+        async def handler(reader, writer):
+            try:
+                await serve(reader, writer)
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        client = GMA2TelnetClient("127.0.0.1", server.sockets[0].getsockname()[1])
+        try:
+            await client.connect()
+            return await use(client)
+        finally:
+            await client.disconnect()
+            server.close()
+
+    async def test_idle_link_does_not_block_the_console(self):
+        import asyncio
+
+        done = asyncio.Event()
+
+        async def serve(reader, writer):
+            for _ in range(300):  # about 4 MB
+                writer.write(self.LINE * 350)
+                await writer.drain()
+            done.set()
+            await asyncio.sleep(1)
+
+        async def use(client):
+            await asyncio.wait_for(done.wait(), timeout=20)
+
+        await self._run(serve, use)
+
+    async def test_old_text_does_not_leak_into_the_next_reply(self):
+        import asyncio
+
+        async def serve(reader, writer):
+            writer.write(b"OLD TEXT\r\n" * 3000)  # 30 KB: below the discard size
+            while b"list" not in await reader.read(1024):
+                pass
+            writer.write(b"REPLY\r\n")
+            await asyncio.sleep(3)
+
+        async def use(client):
+            return await client.send_command_with_response("list world")
+
+        reply = await self._run(serve, use)
+        assert "REPLY" in reply
+        assert "OLD TEXT" not in reply
+
+    async def test_long_reply_is_not_cut(self):
+        import asyncio
+
+        async def serve(reader, writer):
+            while b"list" not in await reader.read(1024):
+                pass
+            writer.write(b"".join(b"row %06d\r\n" % i for i in range(30000)))  # 360 KB
+            await asyncio.sleep(15)
+
+        async def use(client):
+            return await client.send_command_with_response("list all", delay=0.5)
+
+        reply = await self._run(serve, use)
+        assert reply.count("row ") == 30000
+
+    async def test_disconnect_stops_the_idle_reader(self):
+        import asyncio
+
+        async def serve(reader, writer):
+            await asyncio.sleep(1)
+
+        async def use(client):
+            task = client._idle_reader_task
+            await client.disconnect()
+            await asyncio.sleep(0)
+            return task
+
+        task = await self._run(serve, use)
+        assert task.done()

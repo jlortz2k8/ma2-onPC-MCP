@@ -29,6 +29,13 @@ import telnetlib3
 # Configure logger
 logger = logging.getLogger(__name__)
 
+# grandMA2 also sends us the feedback of commands run elsewhere, such as by a
+# plugin. If nobody reads it, telnetlib3 stops accepting data at 128 KB, and
+# onPC freezes and then drops the link. Between commands, unread text above
+# this size is thrown away. Smaller amounts are left for the next command.
+IDLE_DISCARD_BYTES = 64 * 1024
+IDLE_CHECK_SECONDS = 0.1
+
 
 # ── Circuit Breaker ──────────────────────────────────────────────────────
 
@@ -179,6 +186,8 @@ class GMA2TelnetClient:
         self._writer: Any | None = None
         self._connection: Any | None = None  # Kept for compatibility checks
         self._breaker = CircuitBreaker()
+        self._idle_reader_task: asyncio.Task[None] | None = None
+        self._commands_reading = 0  # commands now waiting for their reply
 
         logger.debug(
             f"GMA2TelnetClient initialized: host={host}, port={port}, user={user}"
@@ -187,7 +196,15 @@ class GMA2TelnetClient:
     @property
     def is_connected(self) -> bool:
         """Check whether the telnet connection appears healthy."""
-        return self._writer is not None and self._connection is not None
+        if self._writer is None or self._connection is None:
+            return False
+        # The writer object outlives a dropped link, so ask it as well.
+        return self._writer.is_closing() is not True
+
+    def _require_open(self, message: str) -> None:
+        """Raise ConnectionError if the link has dropped."""
+        if not self.is_connected:
+            raise ConnectionError(message)
 
     def run_sync(self, coro: Any) -> Any:
         """
@@ -230,12 +247,39 @@ class GMA2TelnetClient:
             )
             # Mark connection state
             self._connection = True
+            self._stop_idle_reader()
+            self._idle_reader_task = asyncio.create_task(
+                self._idle_reader(self._reader, self._writer), name="gma2-idle-reader"
+            )
             # Wait for connection to stabilize
             await asyncio.sleep(0.5)
             logger.info(f"Successfully connected to {self.host}:{self.port}")
         except Exception as e:
             logger.error(f"Connection failed: {e}")
             raise ConnectionError(f"Unable to connect to {self.host}:{self.port}: {e}") from e
+
+    @staticmethod
+    def _unread_bytes(reader: Any) -> int:
+        """Bytes received but not read yet (telnetlib3 has no public way to ask)."""
+        return len(getattr(reader, "_buffer", b""))
+
+    def _stop_idle_reader(self) -> None:
+        if self._idle_reader_task is not None:
+            self._idle_reader_task.cancel()
+            self._idle_reader_task = None
+
+    async def _idle_reader(self, reader: Any, writer: Any) -> None:
+        """Keep the link from filling up while no command is reading a reply."""
+        while writer.is_closing() is not True:
+            try:
+                unread = self._unread_bytes(reader)
+                if not self._commands_reading and unread > IDLE_DISCARD_BYTES:
+                    # Never waits: the text is already in the buffer.
+                    await reader.read(unread)
+                    logger.debug("Discarded %d bytes of idle console feedback", unread)
+            except Exception as e:
+                logger.warning("Could not discard idle console feedback: %s", e)
+            await asyncio.sleep(IDLE_CHECK_SECONDS)
 
     async def login(self) -> bool:
         """
@@ -306,6 +350,7 @@ class GMA2TelnetClient:
         try:
             # Send command (automatically add newline)
             full_command = f"{command}\r\n"
+            self._require_open("Console link was lost; command was NOT sent. Try again to reconnect.")
             self._writer.write(full_command)
 
             # Wait for grandMA2 to process command
@@ -356,13 +401,17 @@ class GMA2TelnetClient:
 
         logger.debug(f"Sending command with response: {command}")
 
+        self._commands_reading += 1
         try:
             # Clear any pending data
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._reader.read(4096), timeout=0.1)
+            if unread := self._unread_bytes(self._reader):
+                await self._reader.read(unread)
 
             # Send command
             full_command = f"{command}\r\n"
+            self._require_open("Console link was lost; command was NOT sent. Try again to reconnect.")
             self._writer.write(full_command)
 
             # Wait for grandMA2 to process
@@ -388,6 +437,10 @@ class GMA2TelnetClient:
             except Exception as e:
                 logger.warning(f"Error reading response: {e}")
 
+            self._require_open(
+                "Console link was lost while waiting for the reply; the command "
+                "may or may not have run. Check the console before repeating it."
+            )
             response = "".join(response_parts)
             logger.debug(f"Response received: {len(response)} characters")
         except CircuitOpenError:
@@ -397,10 +450,13 @@ class GMA2TelnetClient:
             raise
         else:
             self._breaker.record_success()
+        finally:
+            self._commands_reading -= 1
         return response
 
     async def disconnect(self) -> None:
         """Close the Telnet connection (async)."""
+        self._stop_idle_reader()
         if self._writer is not None:
             logger.info("Closing connection...")
             self._writer.close()

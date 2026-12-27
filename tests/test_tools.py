@@ -5361,6 +5361,14 @@ class TestIsConnectedProperty:
         client._connection = MagicMock()
         assert client.is_connected is True
 
+    def test_disconnected_when_link_dropped(self):
+        from src.telnet_client import GMA2TelnetClient
+        client = GMA2TelnetClient("127.0.0.1", 30000)
+        client._writer = MagicMock()
+        client._writer.is_closing.return_value = True
+        client._connection = True
+        assert client.is_connected is False
+
     def test_disconnected_when_writer_none(self):
         from src.telnet_client import GMA2TelnetClient
         client = GMA2TelnetClient("127.0.0.1", 30000)
