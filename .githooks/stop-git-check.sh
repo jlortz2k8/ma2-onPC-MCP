@@ -12,7 +12,7 @@ input=$(cat)
 if command -v jq >/dev/null 2>&1; then
   stop_hook_active=$(echo "$input" | jq -r '.stop_hook_active')
 else
-  stop_hook_active=$(echo "$input" | python -c "import sys,json; d=json.load(sys.stdin); print(d.get('stop_hook_active',''))" 2>/dev/null || echo "")
+  stop_hook_active=$(echo "$input" | python -c "import sys,json; d=json.load(sys.stdin); print(str(d.get('stop_hook_active','')).lower())" 2>/dev/null || echo "")
 fi
 if [[ "$stop_hook_active" = "true" ]]; then
   exit 0
