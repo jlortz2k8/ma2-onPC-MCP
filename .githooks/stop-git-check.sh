@@ -40,9 +40,11 @@ fi
 
 current_branch=$(git branch --show-current)
 if [[ -n "$current_branch" ]]; then
-  if git rev-parse "origin/$current_branch" >/dev/null 2>&1; then
+  # Use the branch's own upstream (it may be a fork), else the same name on origin
+  remote_branch=$(git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null) || remote_branch="origin/$current_branch"
+  if git rev-parse "$remote_branch" >/dev/null 2>&1; then
     # Branch exists on remote - compare against it
-    unpushed=$(git rev-list "origin/$current_branch..HEAD" --count 2>/dev/null) || unpushed=0
+    unpushed=$(git rev-list "$remote_branch..HEAD" --count 2>/dev/null) || unpushed=0
     if [[ "$unpushed" -gt 0 ]]; then
       echo "There are $unpushed unpushed commit(s) on branch '$current_branch'. Please push these changes to the remote repository. $no_pr_reminder" >&2
       exit 2
